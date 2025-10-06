@@ -1,0 +1,1019 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Echo Dungeon</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: #111;
+        }
+        #micButton {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            background: #222;
+            border: none;
+            cursor: pointer;
+            transition: background 0.3s;
+        }
+        #micButton:active {
+            background: #444;
+        }
+        .listening {
+            background: #004400 !important;
+        }
+        .start-button {
+            background: #000044 !important;
+        }
+        #textDisplay {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            padding: 0;
+            margin: -1px;
+            overflow: hidden;
+            clip: rect(0, 0, 0, 0);
+            white-space: nowrap;
+            border: 0;
+        }
+    </style>
+</head>
+<body>
+    <div id="textDisplay"></div>
+    <button id="micButton" class="start-button" onclick="handleClick()" aria-label="Voice command button"></button>
+
+    <script>
+        const micButton = document.getElementById('micButton');
+        const textDisplay = document.getElementById('textDisplay');
+
+        function displayText(text) {
+            textDisplay.innerHTML = text;
+        }
+
+        let browserSupport = {
+            speechSynthesis: false,
+            speechRecognition: false,
+            https: false
+        };
+
+        function checkBrowserSupport() {
+            browserSupport.https = window.location.protocol === 'https:' || window.location.hostname === 'localhost';
+            browserSupport.speechSynthesis = !!(window.speechSynthesis && window.SpeechSynthesisUtterance);
+            browserSupport.speechRecognition = !!(window.webkitSpeechRecognition || window.SpeechRecognition);
+        }
+
+        const game = {
+            player: {
+                class: '',
+                level: 1,
+                health: 100,
+                maxHealth: 100,
+                mana: 50,
+                maxMana: 50,
+                gold: 25,
+                inventory: [],
+                position: { x: 2, y: 2 }
+            },
+            dungeon: {
+                grid: {},
+                size: 6,
+                secretRoom: null,
+                hasSecretRoom: false,
+                currentLevel: 1 
+            },
+            currentRoom: null,
+            combat: null,
+            listening: false,
+            started: false,
+            needsClass: true,
+            initialized: false,
+            phase: 'init'
+        };
+
+        const classes = {
+            warrior: {
+                name: 'Warrior',
+                health: 120,
+                maxHealth: 120,
+                mana: 30,
+                maxMana: 30,
+                gold: 50,
+                items: ['Iron Sword', 'Health Potion', 'Health Potion', 'Leather Armor'],
+                special: { name: 'Power Strike', damage: 40, cost: 15, type: 'damage' }
+            },
+            mage: { 
+                name: 'Mage',
+                health: 80,
+                maxHealth: 80,
+                mana: 100,
+                maxMana: 100,
+                gold: 75,
+                items: ['Magic Staff', 'Mana Potion', 'Health Potion', 'Cloth Robes'],
+                // Fireball restored
+                special: { name: 'Fireball', damage: 30, cost: 20, type: 'damage' } 
+            },
+            rogue: {
+                name: 'Rogue',
+                health: 100,
+                maxHealth: 100,
+                mana: 60,
+                maxMana: 60,
+                gold: 100,
+                items: ['Steel Dagger', 'Lockpicks', 'Health Potion', 'Studded Leather'],
+                special: { name: 'Backstab', damage: 35, cost: 25, type: 'damage' }
+            }
+        };
+
+        const roomTypes = {
+            entrance: { description: 'the entrance. Cold stone walls surround you.', hasEnemy: false },
+            empty: { description: 'an empty chamber. Dust covers the floor.', hasEnemy: false },
+            treasure: { description: 'a treasure room. Something glints in the darkness.', hasEnemy: false },
+            enemy: { description: 'a dark chamber. You sense danger.', hasEnemy: true },
+            boss: { description: 'the boss chamber. A powerful presence awaits.', hasEnemy: true },
+            trap: { description: 'a trapped room. Be careful.', hasEnemy: false },
+            stairs: { description: 'a room with a dark stone staircase leading down.', hasEnemy: false }
+        };
+
+        const enemies = {
+            goblin: { name: 'Goblin', health: 30, damage: 8, gold: 5, fleeChance: 0.8 }, // Reduced Gold
+            skeleton: { name: 'Skeleton', health: 40, damage: 10, gold: 8, fleeChance: 0.7 }, // Reduced Gold
+            orc: { name: 'Orc', health: 60, damage: 15, gold: 12, fleeChance: 0.5 }, // Reduced Gold
+            dragon: { name: 'Dragon', health: 150, damage: 30, gold: 50, fleeChance: 0.1 } // Reduced Gold
+        };
+
+        const rings = [
+            { name: 'Ring of Minor Health', effect: '+10 Max Health', stat: 'maxHealth', value: 10 },
+            { name: 'Ring of Minor Mana', effect: '+10 Max Mana', stat: 'maxMana', value: 10 },
+            { name: 'Ring of Protection', effect: '+1 Defense (Reduces all damage by 1)', stat: 'defense', value: 1 } // Defense is not implemented yet but can be later
+        ];
+
+        function speak(text, callback) {
+            displayText(text);
+            if (!browserSupport.speechSynthesis) {
+                if (callback) setTimeout(callback, 2000);
+                return;
+            }
+            try {
+                speechSynthesis.cancel();
+                setTimeout(() => {
+                    const utterance = new SpeechSynthesisUtterance(text.replace(/<[^>]*>/g, ''));
+                    utterance.rate = 0.8;
+                    if (callback) {
+                        utterance.onend = callback;
+                        utterance.onerror = callback;
+                    }
+                    speechSynthesis.speak(utterance);
+                }, 100);
+            } catch (error) {
+                if (callback) setTimeout(callback, 2000);
+            }
+        }
+
+        function speakSequence(messages, callback) {
+            if (messages.length === 0) {
+                if (callback) callback();
+                return;
+            }
+            const [first, ...rest] = messages;
+            speak(first, () => {
+                if (rest.length > 0) {
+                    setTimeout(() => speakSequence(rest, callback), 500);
+                } else if (callback) {
+                    callback();
+                }
+            });
+        }
+
+        let recognition = null;
+
+        function startListening() {
+            if (!browserSupport.speechRecognition || !browserSupport.https) {
+                speak('Voice recognition requires HTTPS and a compatible browser.');
+                return;
+            }
+            if (game.listening) { stopListening(); return; }
+            try {
+                const Recognition = window.webkitSpeechRecognition || window.SpeechRecognition;
+                recognition = new Recognition();
+                recognition.continuous = false;
+                recognition.lang = 'en-US';
+                recognition.onstart = () => {
+                    game.listening = true;
+                    micButton.classList.add('listening');
+                };
+                recognition.onresult = (event) => {
+                    const command = event.results[0][0].transcript.toLowerCase().trim();
+                    displayText(`You said: "${command}"`);
+                    stopListening();
+                    setTimeout(() => processCommand(command), 500);
+                };
+                recognition.onerror = (event) => {
+                    stopListening();
+                    if (event.error !== 'no-speech' && event.error !== 'aborted') {
+                        speak('Voice error. Try again.');
+                    }
+                };
+                recognition.onend = () => stopListening();
+                recognition.start();
+            } catch (error) {
+                speak('Failed to start voice recognition.');
+                stopListening();
+            }
+        }
+
+        function stopListening() {
+            game.listening = false;
+            micButton.classList.remove('listening');
+            if (recognition) {
+                try { recognition.stop(); } catch (e) {}
+                recognition = null;
+            }
+        }
+
+        // NEW: Save game function
+        function saveGame() {
+            try {
+                localStorage.setItem('echoDungeonSave', JSON.stringify(game));
+                speak('Game saved successfully. You can load it next time by saying "load game".');
+            } catch (e) {
+                speak('Error saving game. Your browser may not support local storage.');
+            }
+        }
+
+        // NEW: Load game function
+        function loadGame() {
+            const savedData = localStorage.getItem('echoDungeonSave');
+            if (savedData) {
+                try {
+                    const loadedGame = JSON.parse(savedData);
+                    Object.assign(game, loadedGame);
+
+                    // Re-initialize dynamic references
+                    const key = `${game.player.position.x},${game.player.position.y}`;
+                    game.currentRoom = game.dungeon.grid[key];
+                    
+                    game.initialized = true;
+                    game.started = true;
+                    game.needsClass = false;
+                    game.phase = game.combat ? 'combat' : 'exploration';
+                    micButton.classList.remove('start-button');
+                    
+                    speak(`Game loaded successfully. You are on Level ${game.dungeon.currentLevel} at coordinates ${game.player.position.x}, ${game.player.position.y}.`, () => {
+                        if (game.combat) {
+                            speak(`You are still in combat with a ${game.combat.enemy.name}.`);
+                        } else {
+                            describeRoom();
+                        }
+                    });
+                } catch (e) {
+                    speak('Error loading game data. The save file might be corrupted.');
+                }
+            } else {
+                speak('No saved game found.');
+            }
+        }
+
+
+        function initializeGame() {
+            game.initialized = true;
+            micButton.classList.remove('start-button');
+            speak("Welcome to Echo Dungeon. Say load game to continue, or choose your class: warrior, mage, or rogue."); 
+        }
+
+        function handleClick() {
+            if (!game.initialized) {
+                initializeGame();
+            } else {
+                startListening();
+            }
+        }
+
+        function processCommand(command) {
+            if (command.includes('save game')) { saveGame(); return; }
+            if (command.includes('load game')) { loadGame(); return; }
+
+
+            if (game.needsClass) {
+                if (command.includes('warrior')) selectClass('warrior');
+                else if (command.includes('mage') || command.includes('wizard')) selectClass('mage'); 
+                else if (command.includes('rogue')) selectClass('rogue');
+                else speak('Please say warrior, mage, or rogue, or say load game.');
+                return;
+            }
+
+            if (game.combat) {
+                if (command.includes('attack')) playerAttack();
+                else if (command.includes('defend')) playerDefend();
+                else if (command.includes('special')) playerSpecial();
+                // Potion command calls a dedicated robust handler
+                else if (command.includes('potion') || command.includes('use') || command.includes('drink') || command.includes('take')) processPotionCommand(command); 
+                else if (command.includes('flee') || command.includes('run')) attemptFlee();
+                else speak('Say attack, defend, special, use potion, or flee.');
+                return;
+            }
+
+            // Exploration Commands
+            if (command.includes('status') || command.includes('stats')) characterStatus();
+            else if (command.includes('inventory') || command.includes('items')) listInventory();
+            else if (command.includes('commands') || command.includes('what can i')) listCommands();
+            else if (command.includes('hint')) giveHint();
+            else if (command.includes('north')) move('north');
+            else if (command.includes('south')) move('south');
+            else if (command.includes('east')) move('east');
+            else if (command.includes('west')) move('west');
+            else if (command.includes('meditate') || command.includes('rest')) meditate(); 
+            else if (command.includes('look') || command.includes('around')) describeRoom();
+            else if (command.includes('search')) searchRoom();
+            else if (command.includes('open chest') || command.includes('chest')) openChest();
+            else if (command.includes('stairs') || command.includes('go down')) useStairs();
+            else if (command.includes('wear ring') || command.includes('equip ring')) equipRing(command);
+            else if (command.includes('help')) showHelp();
+            else speak('Unknown command. Say help for options.');
+        }
+
+        function equipRing(command) {
+            const ringName = command.includes('health') ? 'Ring of Minor Health' :
+                             command.includes('mana') ? 'Ring of Minor Mana' : null;
+
+            if (!ringName) {
+                speak('Which ring do you want to wear? Say the full name, like "wear ring of minor health."');
+                return;
+            }
+
+            const ringIndex = game.player.inventory.indexOf(ringName);
+            if (ringIndex === -1) {
+                speak(`You do not have a ${ringName} in your inventory.`);
+                return;
+            }
+
+            const ringData = rings.find(r => r.name === ringName);
+            if (!ringData) {
+                 speak(`Error: Ring data not found for ${ringName}.`);
+                return;
+            }
+
+            // Check if ring is already equipped
+            if (game.player.inventory.includes(`(E) ${ringName}`)) {
+                speak(`You are already wearing the ${ringName}.`);
+                return;
+            }
+
+            // Apply effect
+            game.player.inventory.splice(ringIndex, 1);
+            game.player.inventory.push(`(E) ${ringName}`); // Mark as equipped
+
+            // Handle stat increases
+            if (ringData.stat === 'maxHealth') {
+                game.player.maxHealth += ringData.value;
+                game.player.health += ringData.value;
+                speak(`You equip the ${ringName}. Your Max Health is permanently increased by ${ringData.value}!`);
+            } else if (ringData.stat === 'maxMana') {
+                game.player.maxMana += ringData.value;
+                game.player.mana += ringData.value;
+                speak(`You equip the ${ringName}. Your Max Mana is permanently increased by ${ringData.value}!`);
+            } else {
+                 speak(`You equip the ${ringName}. It is a strange ring, its effect is still mysterious.`);
+            }
+
+            // Rings are permanent, so we don't worry about unequipping for now.
+        }
+
+        function useStairs() {
+            if (game.currentRoom.type === 'stairs') {
+                game.dungeon.currentLevel++;
+                
+                // Regenerate the dungeon grid for the next level (using the same generation logic for now)
+                generateDungeon(); 
+
+                speak(`You descend the dark stairs to Dungeon Level ${game.dungeon.currentLevel}. A fresh chill runs down your spine.`, () => {
+                    describeRoom();
+                });
+            } else {
+                speak('There are no stairs here.');
+            }
+        }
+
+        function selectClass(className) {
+            const classData = classes[className];
+            game.player.class = className;
+            game.player.health = classData.health;
+            game.player.maxHealth = classData.maxHealth;
+            game.player.mana = classData.mana;
+            game.player.maxMana = classData.maxMana;
+            game.player.gold = classData.gold;
+            game.player.inventory = [...classData.items];
+            game.needsClass = false;
+            game.started = true;
+            game.phase = 'exploration';
+            
+            generateDungeon();
+            
+            speakSequence([
+                `You are now a ${classData.name}.`,
+                `Health: ${classData.health}.`,
+                `Mana: ${classData.mana}.`,
+                `Gold: ${classData.gold}.`,
+                `Your adventure begins on Dungeon Level 1!`
+            ], () => {
+                setTimeout(() => describeRoom(), 1000);
+            });
+        }
+
+        function generateDungeon() {
+            const size = game.dungeon.size;
+            game.dungeon.grid = {};
+            
+            const centerX = 2; 
+            const centerY = 2;
+            
+            for (let x = 0; x < size; x++) {
+                for (let y = 0; y < size; y++) {
+                    const key = `${x},${y}`;
+                    const distanceX = Math.abs(x - centerX);
+                    const distanceY = Math.abs(y - centerY);
+                    const distanceFromCenter = distanceX + distanceY;
+                    
+                    let roomData = { visited: false, searched: false, hasChest: false };
+
+                    if (x === centerX && y === centerY) {
+                        // Entrance at (2,2)
+                        game.dungeon.grid[key] = { type: 'entrance', ...roomTypes.entrance, ...roomData };
+                    } else if (x === size - 1 && y === size - 1) { 
+                        // Boss room at bottom-right of 6x6 grid (5,5)
+                        game.dungeon.grid[key] = {
+                            type: 'boss',
+                            ...roomTypes.boss,
+                            ...roomData,
+                            hasChest: true,
+                            enemy: { ...enemies.dragon }
+                        };
+                    } else if (x === size - 1 && y === size - 2) { 
+                        // New: Stairs room next to the boss room at (5,4)
+                        game.dungeon.grid[key] = { type: 'stairs', ...roomTypes.stairs, ...roomData };
+                    } else {
+                        let isEnemy = false;
+                        let enemyType = null;
+                        
+                        // Increase density of interesting rooms by lowering 'empty' room chance
+                        let isInteresting = Math.random() < 0.7; // 70% chance of enemy/treasure/trap
+
+                        if (distanceFromCenter >= 5) { // Deepest rooms
+                            isEnemy = Math.random() < 0.8;
+                            enemyType = Math.random() < 0.6 ? 'orc' : 'skeleton';
+                            roomData.hasChest = !isEnemy && Math.random() < 0.6; // Higher treasure if no enemy
+                        } else if (distanceFromCenter >= 3) { // Mid rooms
+                            isEnemy = Math.random() < 0.55;
+                            enemyType = Math.random() < 0.7 ? 'skeleton' : 'orc';
+                            roomData.hasChest = !isEnemy && Math.random() < 0.5;
+                        } else if (distanceFromCenter >= 1) { // Close rooms
+                            isEnemy = Math.random() < 0.3;
+                            enemyType = 'goblin';
+                            roomData.hasChest = !isEnemy && Math.random() < 0.7; // Higher treasure if no enemy
+                        }
+                        
+                        if (isEnemy) {
+                            game.dungeon.grid[key] = {
+                                type: 'enemy',
+                                ...roomTypes.enemy,
+                                ...roomData,
+                                enemy: { ...enemies[enemyType] }
+                            };
+                        } else if (roomData.hasChest) {
+                            game.dungeon.grid[key] = {
+                                type: 'treasure',
+                                ...roomTypes.treasure,
+                                ...roomData
+                            };
+                        } else if (isInteresting && Math.random() < 0.1) { // Small chance of traps in empty spots
+                            game.dungeon.grid[key] = {
+                                type: 'trap',
+                                ...roomTypes.trap,
+                                ...roomData
+                            };
+                        } else {
+                            game.dungeon.grid[key] = {
+                                type: 'empty',
+                                ...roomTypes.empty,
+                                ...roomData
+                            };
+                        }
+                    }
+                }
+            }
+            
+            if (Math.random() < 0.2) {
+                game.dungeon.hasSecretRoom = true;
+            }
+            
+            // Set starting position for the level
+            game.player.position = { x: centerX, y: centerY };
+            game.currentRoom = game.dungeon.grid[`${centerX},${centerY}`];
+        }
+
+        function move(direction) {
+            const { x, y } = game.player.position;
+            let newX = x, newY = y;
+            
+            if (direction === 'north') newY--;
+            else if (direction === 'south') newY++;
+            else if (direction === 'east') newX++;
+            else if (direction === 'west') newX--;
+            
+            if (newX < 0 || newX >= game.dungeon.size || newY < 0 || newY >= game.dungeon.size) {
+                speak('You cannot go that way. There is a solid wall.');
+                return;
+            }
+            
+            game.player.position = { x: newX, y: newY };
+            const key = `${newX},${newY}`;
+            game.currentRoom = game.dungeon.grid[key];
+            
+            if (game.currentRoom.type === 'trap') {
+                if (!game.currentRoom.visited) {
+                    game.player.health -= 10;
+                    speak(`You step on a hidden pressure plate! You take 10 damage! Current health: ${game.player.health}.`);
+                    if (game.player.health <= 0) {
+                        setTimeout(() => gameOver(), 1000);
+                        return;
+                    }
+                }
+            }
+
+            game.currentRoom.visited = true;
+            describeRoom();
+        }
+
+        function describeRoom() {
+            const room = game.currentRoom;
+            const messages = [`You are on Level ${game.dungeon.currentLevel} in ${room.description}`];
+            
+            if (room.type === 'stairs') {
+                messages.push('You see a staircase leading down to the next level. Say "go down" to use it.');
+            } else if (room.hasEnemy && room.enemy && room.enemy.health > 0) {
+                messages.push(`A ${room.enemy.name} blocks your path!`);
+                speakSequence(messages, () => {
+                    setTimeout(() => startCombat(room.enemy), 1000);
+                });
+                return;
+            } else {
+                if (room.hasChest && !room.searched) {
+                    messages.push('You see a treasure chest here.');
+                }
+                if (!room.searched) {
+                    messages.push('You could search this room.');
+                }
+            }
+            messages.push('Which direction will you go?');
+            speakSequence(messages);
+        }
+
+        function determineLoot() {
+            const roll = Math.random();
+            if (roll < 0.4) {
+                // High chance for health/mana potions
+                const item = Math.random() < 0.6 ? 'Health Potion' : 'Mana Potion';
+                return { type: 'item', item: item };
+            } else if (roll < 0.6) {
+                // Chance for a ring
+                const ring = rings[Math.floor(Math.random() * rings.length)];
+                return { type: 'ring', item: ring.name };
+            } else {
+                // Low chance for gold
+                const goldFound = Math.floor(Math.random() * 8) + 2; // Reduced gold amount
+                return { type: 'gold', amount: goldFound };
+            }
+        }
+
+        function searchRoom() {
+            const room = game.currentRoom;
+            
+            if (room.searched) {
+                speak('You already searched this room.');
+                return;
+            }
+            
+            room.searched = true;
+            
+            if (game.dungeon.hasSecretRoom && !game.dungeon.secretRoom && Math.random() < 0.15) {
+                game.dungeon.secretRoom = true;
+                speakSequence([
+                    'You found a secret passage!',
+                    'Inside, you discover a Ring of Minor Mana and a health potion!'
+                ]);
+                game.player.inventory.push('Ring of Minor Mana', 'Health Potion');
+            } else {
+                const loot = determineLoot();
+                if (loot.type === 'gold') {
+                    game.player.gold += loot.amount;
+                    speak(`You found ${loot.amount} gold hidden in the shadows.`);
+                } else if (loot.type === 'item') {
+                    game.player.inventory.push(loot.item);
+                    speak(`You found a hidden ${loot.item}!`);
+                } else if (loot.type === 'ring') {
+                    game.player.inventory.push(loot.item);
+                    speak(`You found a mystical ${loot.item}! You can equip it using 'wear ring'.`);
+                } else {
+                    speak('You search the room but find nothing.');
+                }
+            }
+        }
+
+        function openChest() {
+            const room = game.currentRoom;
+            
+            if (!room.hasChest) {
+                speak('There is no chest here.');
+                return;
+            }
+            
+            if (room.searched) {
+                speak('The chest is empty. You already looted it.');
+                return;
+            }
+            
+            room.searched = true;
+            
+            if (Math.random() < 0.1) {
+                speak('It is a mimic!');
+                const mimic = { name: 'Mimic', health: 45, damage: 12, gold: 15, fleeChance: 0.5 };
+                startCombat(mimic);
+            } else {
+                const loot1 = determineLoot();
+                const loot2 = determineLoot();
+                
+                let messages = ['You open the chest and find:'];
+                
+                if (loot1.type === 'gold') {
+                    game.player.gold += loot1.amount;
+                    messages.push(`${loot1.amount} gold.`);
+                } else if (loot1.type === 'item') {
+                    game.player.inventory.push(loot1.item);
+                    messages.push(`a ${loot1.item}.`);
+                } else if (loot1.type === 'ring') {
+                    game.player.inventory.push(loot1.item);
+                    messages.push(`a ${loot1.item}.`);
+                }
+
+                if (loot2.type === 'gold') {
+                    game.player.gold += loot2.amount;
+                    messages.push(`${loot2.amount} gold.`);
+                } else if (loot2.type === 'item') {
+                    game.player.inventory.push(loot2.item);
+                    messages.push(`a ${loot2.item}.`);
+                } else if (loot2.type === 'ring') {
+                    game.player.inventory.push(loot2.item);
+                    messages.push(`a ${loot2.item}.`);
+                }
+                
+                if (messages.length === 1) { messages.push('Nothing useful.'); }
+
+                speakSequence(messages);
+            }
+        }
+
+        function meditate() {
+            if (game.combat) {
+                speak('You cannot meditate during combat!');
+                return;
+            }
+            const manaRestored = 10;
+            const previousMana = game.player.mana;
+            
+            if (game.player.mana === game.player.maxMana) {
+                speak('You are already at full mana.');
+                return;
+            }
+
+            game.player.mana = Math.min(game.player.maxMana, game.player.mana + manaRestored);
+            const actualRestored = game.player.mana - previousMana;
+
+            speak(`You meditate for a moment and restore ${actualRestored} mana. Current mana: ${game.player.mana}.`);
+        }
+
+        function startCombat(enemy) {
+            game.combat = { enemy: { ...enemy }, playerDefending: false };
+            game.phase = 'combat';
+            
+            speakSequence([
+                `Combat begins!`,
+                `${enemy.name} has ${enemy.health} health.`,
+                `What will you do? Say attack, defend, special, use potion, or flee.`
+            ]);
+        }
+        
+        // NEW: Dedicated, robust potion command processor
+        function processPotionCommand(command) {
+            let potionType = null;
+            
+            if (command.includes('health') || command.includes('heal')) potionType = 'Health Potion';
+            else if (command.includes('mana')) potionType = 'Mana Potion';
+            
+            // Fallback for just "use potion"
+            if (!potionType) {
+                const healthIdx = game.player.inventory.indexOf('Health Potion');
+                const manaIdx = game.player.inventory.indexOf('Mana Potion');
+                
+                if (healthIdx !== -1 && game.player.health < game.player.maxHealth) {
+                    potionType = 'Health Potion';
+                } else if (manaIdx !== -1 && game.player.mana < game.player.maxMana) {
+                    potionType = 'Mana Potion';
+                } else if (healthIdx !== -1) {
+                    potionType = 'Health Potion';
+                } else if (manaIdx !== -1) {
+                    potionType = 'Mana Potion';
+                }
+            }
+            
+            if (potionType) {
+                usePotion(potionType);
+            } else {
+                speak('You have no usable potions, or I did not understand which one.');
+            }
+        }
+
+        function playerAttack() {
+            const baseDamage = 15;
+            const damage = baseDamage + Math.floor(Math.random() * 15);
+            game.combat.enemy.health -= damage;
+            
+            speakSequence([
+                `You attack for ${damage} damage!`,
+                `${game.combat.enemy.name} has ${Math.max(0, game.combat.enemy.health)} health left.`
+            ], () => {
+                if (game.combat.enemy.health <= 0) {
+                    setTimeout(() => combatVictory(), 1000);
+                } else {
+                    setTimeout(() => enemyTurn(), 1000);
+                }
+            });
+        }
+
+        function playerDefend() {
+            game.combat.playerDefending = true;
+            speak('You raise your guard.', () => {
+                setTimeout(() => enemyTurn(), 1000);
+            });
+        }
+
+        function playerSpecial() {
+            const classData = classes[game.player.class];
+            const special = classData.special;
+            
+            if (game.player.mana < special.cost) {
+                speak(`Not enough mana. You need ${special.cost}.`);
+                return;
+            }
+            
+            game.player.mana -= special.cost;
+            
+            if (special.type === 'damage') {
+                const damage = special.damage; 
+                game.combat.enemy.health -= damage;
+                
+                speakSequence([
+                    `You use ${special.name}!`,
+                    `${damage} damage!`,
+                    `${game.combat.enemy.name} has ${Math.max(0, game.combat.enemy.health)} health left.`
+                ], () => {
+                    if (game.combat.enemy.health <= 0) {
+                        setTimeout(() => combatVictory(), 1000);
+                    } else {
+                        setTimeout(() => enemyTurn(), 1000);
+                    }
+                });
+            }
+        }
+
+        function usePotion(potionType) {
+            
+            const idx = game.player.inventory.indexOf(potionType);
+            if (idx === -1) {
+                speak(`You do not have a ${potionType}.`);
+                return;
+            }
+            
+            game.player.inventory.splice(idx, 1);
+            
+            if (potionType === 'Health Potion') {
+                const heal = 40;
+                game.player.health = Math.min(game.player.maxHealth, game.player.health + heal);
+                speak(`You drink a health potion and restore ${heal} health. Health: ${game.player.health}.`, () => {
+                    setTimeout(() => enemyTurn(), 1000);
+                });
+            } else {
+                const restore = 30;
+                game.player.mana = Math.min(game.player.maxMana, game.player.mana + restore);
+                speak(`You drink a mana potion and restore ${restore} mana. Mana: ${game.player.mana}.`, () => {
+                    setTimeout(() => enemyTurn(), 1000);
+                });
+            }
+        }
+
+        function attemptFlee() {
+            const chance = game.combat.enemy.fleeChance;
+            const roll = Math.random();
+            
+            speak(`Attempting to flee...`, () => {
+                setTimeout(() => {
+                    if (roll < chance) {
+                        speak('You successfully escape!', () => {
+                            game.combat = null;
+                            game.phase = 'exploration';
+                            setTimeout(() => {
+                                // Move back to entrance
+                                const centerX = 2;
+                                const centerY = 2;
+                                game.player.position = { x: centerX, y: centerY };
+                                const key = `${centerX},${centerY}`;
+                                game.currentRoom = game.dungeon.grid[key];
+                                speak('You flee back to the entrance.');
+                            }, 1000);
+                        });
+                    } else {
+                        speak('You fail to escape!', () => {
+                            setTimeout(() => enemyTurn(), 1000);
+                        });
+                    }
+                }, 1000);
+            });
+        }
+
+        function enemyTurn() {
+            let damage = game.combat.enemy.damage;
+            
+            if (game.combat.playerDefending) {
+                damage = Math.floor(damage * 0.5);
+                game.combat.playerDefending = false;
+            }
+            
+            game.player.health -= damage;
+            
+            speakSequence([
+                `${game.combat.enemy.name} attacks for ${damage} damage!`,
+                `Your health: ${Math.max(0, game.player.health)}.`
+            ], () => {
+                if (game.player.health <= 0) {
+                    setTimeout(() => gameOver(), 1000);
+                } else {
+                    setTimeout(() => {
+                        speak('What will you do?');
+                    }, 500);
+                }
+            });
+        }
+
+        function combatVictory() {
+            const gold = game.combat.enemy.gold;
+            game.player.gold += gold;
+            
+            if (game.currentRoom.enemy) {
+                game.currentRoom.enemy.health = 0;
+            }
+            
+            speakSequence([
+                `${game.combat.enemy.name} defeated!`,
+                `You gain ${gold} gold!`
+            ], () => {
+                game.combat = null;
+                game.phase = 'exploration';
+                
+                if (game.currentRoom.type === 'boss') {
+                    setTimeout(() => dungeonComplete(), 1500);
+                } else {
+                    setTimeout(() => speak('What will you do next?'), 1000);
+                }
+            });
+        }
+
+        function dungeonComplete() {
+            speakSequence([
+                'You defeated the dragon!',
+                'The dungeon is cleared, but you see a staircase in a nearby room to level 2!',
+                `Final gold: ${game.player.gold}.`,
+                'You are victorious for now!'
+            ]);
+        }
+
+        function gameOver() {
+            speakSequence([
+                'You have been defeated.',
+                'Your adventure ends here.',
+                `Final gold: ${game.player.gold}.`,
+                'Game over.'
+            ]);
+        }
+
+        function characterStatus() {
+            const classData = classes[game.player.class];
+            const special = classData.special;
+            const specialInfo = special.type === 'damage' ? `Deals ${special.damage} damage.` : `Restores ${special.heal} health.`;
+            const equippedRings = game.player.inventory.filter(i => i.startsWith('(E)'));
+
+            let messages = [
+                `Class: ${classData.name}.`,
+                `Health: ${game.player.health} of ${game.player.maxHealth}.`,
+                `Mana: ${game.player.mana} of ${game.player.maxMana}.`,
+                `Special ability: ${special.name}. Costs ${special.cost} mana. ${specialInfo}`,
+                `Gold: ${game.player.gold}.`,
+            ];
+
+            if (equippedRings.length > 0) {
+                messages.push(`Equipped: ${equippedRings.join(', ').replace(/\(E\)\s*/g, '')}.`);
+            } else {
+                 messages.push(`Equipped: Nothing.`);
+            }
+
+            speakSequence(messages);
+        }
+
+        function listInventory() {
+            if (game.player.inventory.length === 0) {
+                speak(`Empty inventory. Gold: ${game.player.gold}.`);
+            } else {
+                const healthPotions = game.player.inventory.filter(i => i === 'Health Potion').length;
+                const manaPotions = game.player.inventory.filter(i => i === 'Mana Potion').length;
+                const ringsList = game.player.inventory.filter(i => rings.some(r => r.name === i) || i.startsWith('(E)'));
+                const otherItems = game.player.inventory.filter(i => i !== 'Health Potion' && i !== 'Mana Potion' && !ringsList.includes(i));
+                
+                const messages = ['Inventory:'];
+                if (healthPotions > 0) messages.push(`${healthPotions} health potion${healthPotions > 1 ? 's' : ''}.`);
+                if (manaPotions > 0) messages.push(`${manaPotions} mana potion${manaPotions > 1 ? 's' : ''}.`);
+                if (ringsList.length > 0) messages.push(`Rings: ${ringsList.join(', ')}.`);
+                if (otherItems.length > 0) messages.push(otherItems.join(', ') + '.');
+                messages.push(`Gold: ${game.player.gold}.`);
+                
+                speakSequence(messages);
+            }
+        }
+
+        function showHelp() {
+            if (game.phase === 'combat') {
+                speak('Combat commands: attack, defend, special, use potion, or flee.');
+            } else {
+                speak('Exploration commands: north, south, east, west, look around, search, open chest, meditate, wear ring, go down (if stairs are present), status, inventory, save game, load game, or help.');
+            }
+        }
+
+        function listCommands() {
+            if (game.phase === 'combat') {
+                speakSequence([
+                    'Combat commands:',
+                    'Attack. Deal damage.',
+                    'Defend. Reduce incoming damage.',
+                    'Special. Use your class ability.',
+                    'Use potion. Heal or restore mana.',
+                    'Flee. Try to escape.'
+                ]);
+            } else {
+                speakSequence([
+                    'Movement: north, south, east, west, go down (for stairs).',
+                    'Actions: look around, search, open chest, meditate, wear ring.',
+                    'Info: status, inventory, hint.',
+                    'System: save game, load game, commands.'
+                ]);
+            }
+        }
+
+        function giveHint() {
+            if (game.phase === 'combat') {
+                if (game.player.health < 30) {
+                    speak('Your health is low. Consider using a health potion or defending.');
+                } else if (game.player.mana >= classes[game.player.class].special.cost) {
+                    speak(`You have enough mana for ${classes[game.player.class].special.name}.`);
+                } else {
+                    speak('Try attacking or defending based on your health.');
+                }
+            } else {
+                const room = game.currentRoom;
+                if (room.type === 'stairs') {
+                     speak('A staircase is here. Say "go down" to descend to the next level.');
+                } else if (room.hasChest && !room.searched) {
+                    speak('There is a chest here. Say open chest.');
+                } else if (!room.searched) {
+                    speak('You have not searched this room yet. Try searching.');
+                } else if (game.player.mana < game.player.maxMana * 0.5) {
+                    speak('Your mana is low. Consider saying meditate to recover.');
+                } else if (room.type === 'boss') {
+                    speak('This is a boss room. Be prepared for a tough fight.');
+                } else {
+                    speak('Explore in different directions. The deepest part of the dungeon is at the far south and east (bottom right corner).');
+                }
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            checkBrowserSupport();
+            setTimeout(() => {
+                speak('Echo Dungeon is ready. Tap the screen to begin.');
+            }, 1000);
+        });
+
+        micButton.addEventListener('contextmenu', (e) => e.preventDefault());
+    </script>
+</body>
+</html>
